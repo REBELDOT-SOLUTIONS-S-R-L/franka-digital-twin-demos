@@ -1,7 +1,7 @@
 # fr3-ball-place
 
 The RealSense finds the yellow ball and the grey support (an upright tube) on the table, the twin draws
-both, and the FR3 picks the ball and puts it on the support.
+both, and the FR3 picks the ball, puts it on top of the support and goes home.
 
 ## How it works
 
@@ -11,8 +11,9 @@ both, and the FR3 picks the ball and puts it on the support.
   last 7 frames. Publishes `/ball_place/detections` (JSON) and `/twin/objects`, which the twin draws.
   Live: 60 / 60 frames detected, ~1 mm standard deviation, ~30 ms per frame.
 - **Sequencer** (`ball_place`): gripper pointing down: above the ball → down → close → lift → above the
-  support → down → open → retreat. The ball is released 4 mm above where it rests on the rim. Vertical
-  moves are split until they stay within 6 mm of a straight line. IK and checks use the commander's own
+  support → down → open → retreat → home (ready pose). The ball sits on top of the support: it is let
+  go with its bottom 3 mm above the support's top. Vertical moves are split until they stay within 6 mm
+  of a straight line. IK and checks use the commander's own
   model and planner, plus hand clearance from the support (and from the ball until it is grasped). Each
   step then goes to the commander as a goal, is planned and checked again there, and executed.
   The detection is taken once, at the start (during the run the arm hides the objects).

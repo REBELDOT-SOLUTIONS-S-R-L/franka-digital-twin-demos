@@ -7,12 +7,15 @@ Steps (gripper pointing straight down, the same yaw throughout):
   grasp       close the gripper
   lift        back up to the approach height
   above support / down to release / release / retreat
-The ball is released RELEASE_GAP above where it rests on the support's rim.
+  home        the FR3's ready pose (HOME)
+The ball sits on top of the support: it is released with its bottom RELEASE_GAP above the
+support's top and settles on the rim.
 
 Every goal comes from FR3Model.ik (the commander's model) seeded with the previous one, so the arm
 never flips between steps. The chain is then checked with the commander's own planner
 (plan_motion: joint limits, table, workspace, self-collision, durations) plus what the commander
-does not know: the hand must clear the support (always) and the ball (until it is grasped).
+does not know: the hand must clear the support (always, and with the ball on it when going
+home) and the ball (until it is grasped).
 Vertical moves are split until the joint-space path stays within LINE_TOLERANCE of the line.
 The commander checks every goal again when it gets it.
 """
@@ -28,8 +31,8 @@ from fr3_twin_commander.planner import Limits, plan_motion
 OPEN, CLOSED = 0.04, 0.0      # m per finger
 APPROACH = 0.10               # m above the grasp / release pose
 CARRY_CLEARANCE = 0.05        # m: ball bottom above the support's top while carrying
-RELEASE_GAP = 0.004           # m: ball bottom above its resting place when released
-SUPPORT_WALL = 0.003          # m: the tube's wall (inner radius = outer - wall)
+RELEASE_GAP = 0.003           # m: ball bottom above the support's top when released
+HOME = np.array([0.0, -0.785398, 0.0, -2.356194, 0.0, 1.570796, 0.785398])  # FR3 ready pose
 OBJECT_MARGIN = 0.01          # m: hand / fingers clearance from the objects (outside the grasp)
 LINE_TOLERANCE = 0.006        # m: vertical moves stay this close to the straight line
 IK_TOLERANCE = (0.001, 0.01)  # m, rad
@@ -54,14 +57,6 @@ def top_down(xyz, yaw: float) -> np.ndarray:
     return T
 
 
-def resting_centre(ball_r: float, support_top: np.ndarray, support_r: float) -> np.ndarray | None:
-    """Where the ball's centre ends up on the tube's rim (None: it would fall in)."""
-    inner = support_r - SUPPORT_WALL
-    if inner >= ball_r * 0.95:
-        return None
-    return support_top + np.array([0.0, 0.0, np.sqrt(ball_r**2 - max(inner, 0.0) ** 2)])
-
-
 class BallPlaceTask:
     def __init__(self, model: FR3Model, pairs, limits: Limits | None = None):
         self.model, self.pairs, self.limits = model, pairs, limits or Limits()
@@ -70,10 +65,7 @@ class BallPlaceTask:
     def plan(self, q_now, finger_now: float, ball_c, ball_r: float, sup_top, sup_r: float, sup_h: float):
         """(steps, "") or ([], why not). Positions in the robot base frame (m)."""
         ball_c, sup_top = np.asarray(ball_c, float), np.asarray(sup_top, float)
-        rest = resting_centre(ball_r, sup_top, sup_r)
-        if rest is None:
-            return [], f"the support's opening ({2 * sup_r * 1000:.0f} mm) is too wide for the ball ({2 * ball_r * 1000:.0f} mm)"
-        release = rest + [0.0, 0.0, RELEASE_GAP]
+        release = sup_top + [0.0, 0.0, ball_r + RELEASE_GAP]  # ball centre when it is let go
         carry_z = max(ball_c[2] + APPROACH, release[2] + CARRY_CLEARANCE + APPROACH * 0.5)
         poses = {  # name -> (TCP position, gripper)
             "above ball": (np.r_[ball_c[:2], carry_z], None),
@@ -111,7 +103,7 @@ class BallPlaceTask:
             finger = OPEN
         sequence = [("above ball", None, "transit"), ("down to the ball", None, "line"), ("grasp", CLOSED, None),
                     ("lift", None, "line"), ("above support", None, "transit"), ("down to release", None, "line"),
-                    ("release", OPEN, None), ("retreat", None, "line")]
+                    ("release", OPEN, None), ("retreat", None, "line"), ("home", None, "joints")]
         holding = False
         for name, grip, move in sequence:
             if grip is not None:
@@ -119,18 +111,24 @@ class BallPlaceTask:
                 finger = grip if grip == OPEN else 0.03  # closing stops at the ball (checks use ~its width)
                 holding = grip == CLOSED
                 continue
-            xyz = poses[name][0]
-            q_goal = self._ik(xyz, yaw, q)
-            if q_goal is None:
-                return [], f"{name}: no IK solution for {np.round(xyz, 3).tolist()} at yaw {np.degrees(yaw):.0f} deg"
-            parts = [q_goal] if move == "transit" else self._line(q, q_goal, yaw)
+            if move == "joints":
+                q_goal = HOME.copy()
+            else:
+                xyz = poses[name][0]
+                q_goal = self._ik(xyz, yaw, q)
+                if q_goal is None:
+                    return [], f"{name}: no IK solution for {np.round(xyz, 3).tolist()} at yaw {np.degrees(yaw):.0f} deg"
+            if move == "joints" and float(np.max(np.abs(q_goal - q))) < 1e-3:
+                continue  # already home
+            parts = self._line(q, q_goal, yaw) if move == "line" else [q_goal]
             if parts is None:
                 return [], f"{name}: cannot keep the vertical move straight"
             for k, qg in enumerate(parts):
                 plan = plan_motion(self.model, q, qg, self.limits, self.pairs, finger=finger)
                 if not plan.ok:
                     return [], f"{name}: {plan.reason}"
-                hit = self._object_hit(plan.positions, finger, ball=not holding and name == "above ball")
+                hit = self._object_hit(plan.positions, finger, ball=not holding and name == "above ball",
+                                       ball_on_support=name == "home")
                 if hit:
                     return [], f"{name}: {hit}"
                 label = name if len(parts) == 1 else f"{name} ({k + 1}/{len(parts)})"
@@ -157,10 +155,12 @@ class BallPlaceTask:
         a, b = self._line(q0, qm, yaw, depth + 1), self._line(qm, q1, yaw, depth + 1)
         return None if a is None or b is None else a + b
 
-    def _object_hit(self, positions, finger: float, ball: bool) -> str:
-        """The hand passing through the support (or the ball, before grasping it)."""
+    def _object_hit(self, positions, finger: float, ball: bool, ball_on_support: bool = False) -> str:
+        """The hand passing through the support (or the ball, before grasping it / once it sits on top)."""
         sup_top, sup_r, sup_h = self.objects["support"]
         ball_c, ball_r = self.objects["ball"]
+        if ball_on_support:
+            sup_top, sup_r = sup_top + [0.0, 0.0, 2 * ball_r], max(sup_r, ball_r)
         for q in positions[:: max(1, len(positions) // 25)]:
             pts = self.model.world_points(q, finger)
             for link in HAND_LINKS:

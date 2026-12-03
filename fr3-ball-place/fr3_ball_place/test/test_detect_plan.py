@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from fr3_ball_place.detect import detect, quat_matrix
-from fr3_ball_place.task import BallPlaceTask, load_model, resting_centre
+from fr3_ball_place.task import HOME, RELEASE_GAP, BallPlaceTask, load_model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FRAMES = sorted(glob.glob(os.path.join(HERE, "..", "..", "data", "*.npz")))
@@ -35,12 +35,6 @@ def test_detect(path):
     assert abs(ball.centre[2] - dbg["plane"][2] - ball.radius) < 0.01  # resting on the table
 
 
-def test_resting_centre():
-    top = np.array([0.3, 0.2, 0.1])
-    assert resting_centre(0.03, top, 0.04) is None  # falls in
-    assert abs(resting_centre(0.03, top, 0.018)[2] - (0.1 + np.sqrt(0.03**2 - 0.015**2))) < 1e-9
-
-
 def test_plan_from_ready():
     model, pairs = load_model(os.path.join(COMMANDER, "urdf", "fr3.urdf"), os.path.join(COMMANDER, "urdf", "fr3.srdf"))
     steps, why = BallPlaceTask(model, pairs).plan(READY, 0.04, [0.295, -0.086, 0.032], 0.03, [0.284, 0.188, 0.106], 0.018, 0.098)
@@ -51,7 +45,16 @@ def test_plan_from_ready():
     assert np.allclose(model.tcp(grasp.q)[:3, 3], [0.295, -0.086, 0.032], atol=0.002)
     assert model.tcp(grasp.q)[2, 2] < -0.999  # pointing straight down
     release = steps[names.index("release")]
-    assert np.allclose(model.tcp(release.q)[:2, 3], [0.284, 0.188], atol=0.002)
+    # ball (r 3 cm) released just above the support's top, centred on it
+    assert np.allclose(model.tcp(release.q)[:3, 3], [0.284, 0.188, 0.106 + 0.03 + RELEASE_GAP], atol=0.002)
+    assert names[-1] == "home" and np.allclose(steps[-1].q, HOME)
+
+
+def test_wide_support_still_planned():
+    """The ball sits on top of the support, whatever its opening."""
+    model, pairs = load_model(os.path.join(COMMANDER, "urdf", "fr3.urdf"), os.path.join(COMMANDER, "urdf", "fr3.srdf"))
+    steps, why = BallPlaceTask(model, pairs).plan(READY, 0.04, [0.295, -0.086, 0.032], 0.03, [0.284, 0.188, 0.106], 0.04, 0.098)
+    assert steps, why
 
 
 def test_plan_refuses_unreachable():

@@ -168,7 +168,7 @@ class Sequencer(Node):
                 self._publish(f"step {self.step}")
                 self._do(step, f"ball_place-{k + 1}", dry_run)
             self.state = "done"
-            self._publish("done: the ball is on the support" if not dry_run else
+            self._publish("done: the ball is on the support, the robot is home" if not dry_run else
                           "dry run done: every step was planned and accepted by the commander; nothing moved")
         except Stopped:
             self.state = "stopped"
