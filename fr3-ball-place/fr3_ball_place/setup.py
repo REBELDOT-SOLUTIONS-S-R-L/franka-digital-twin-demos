@@ -21,5 +21,6 @@ setup(
         f"sequencer = {PACKAGE}.sequencer:main",
         f"record = {PACKAGE}.record:main",
         f"replay = {PACKAGE}.replay:main",
+        f"ballctl = {PACKAGE}.ballctl:main",
     ]},
 )

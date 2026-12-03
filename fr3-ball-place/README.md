@@ -18,25 +18,26 @@ both, and the FR3 picks the ball, puts it on top of the support and goes home.
   step then goes to the commander as a goal, is planned and checked again there, and executed.
   The detection is taken once, at the start (during the run the arm hides the objects).
 
-## Safety
-
-- The robot moves only with `fr3twin start --live` **and** `allow_motion:=true`. With a dry-run commander,
-  `~/run` sends every step to the commander for planning, and nothing moves.
-- The commander does not know the ball or the support; only the sequencer's clearance check does.
-- `/ball_place/stop` or the twin's STOP stops the robot.
-- Tested against `mock_robot` only, not on the real robot.
-
 ## Run
 
-On the robot PC:
+On the robot PC (`fr3ballplace`, like `fr3twin`):
 ```bash
-fr3twin start --cameras                                  # + --live only when the robot may move
-ros2 launch fr3_ball_place ball_place.launch.py          # + allow_motion:=true with --live
-ros2 service call /ball_place/check std_srvs/srv/Trigger # plan only
-ros2 service call /ball_place/run std_srvs/srv/Trigger
-ros2 service call /ball_place/stop std_srvs/srv/Trigger
+fr3ballplace start [--live] [--bg]   # twin stack with cameras (fr3twin's checks) + detector + sequencer
+fr3ballplace check                   # find the ball and the support, plan every step; nothing moves
+fr3ballplace run                     # pick, place, go home; Ctrl+C stops the robot
+fr3ballplace status | stop | logs
 ```
-On the workstation, `./run.sh gui` in `franka-digital-twin` shows the ball, the support and the arm.
+`start` uses a twin stack that already runs with cameras, or starts one (`fr3twin start --cameras --bg`)
+and stops it again on `fr3ballplace stop` or Ctrl+C. On the workstation, `./run.sh gui` in
+`franka-digital-twin` shows the ball, the support and the arm.
+
+## Safety
+
+- The robot moves only after `fr3ballplace start --live`. Without it the commander cannot move the robot,
+  and `run` has every step planned and checked by it.
+- The commander does not know the ball or the support; only the sequencer's clearance check does.
+- Ctrl+C during `run`, `fr3ballplace stop`, the twin's STOP or the robot's stop button stop the robot.
+- Tested against `mock_robot` and `--fake`, not on the real robot.
 
 ## Setup
 

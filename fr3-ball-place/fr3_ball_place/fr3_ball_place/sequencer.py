@@ -172,8 +172,12 @@ class Sequencer(Node):
                           "dry run done: every step was planned and accepted by the commander; nothing moved")
         except Stopped:
             self.state = "stopped"
-            self._publish("stopped", warn=True)
+            self._publish(f"stopped at {self.step}", warn=True)
         except Exception as e:  # noqa: BLE001
+            if self.stop_flag.is_set():  # the commander disarmed because we asked it to stop
+                self.state = "stopped"
+                self._publish(f"stopped at {self.step}", warn=True)
+                return
             self.state = "failed"
             self._publish(f"failed at {self.step}: {e}", warn=True)
             if self.cli["stop"].service_is_ready():

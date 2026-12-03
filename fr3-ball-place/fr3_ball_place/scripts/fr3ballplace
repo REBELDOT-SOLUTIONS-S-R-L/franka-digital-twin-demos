@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# fr3ballplace: the ball-place demo on the robot PC.
+#
+#   fr3ballplace start [--live] [--bg] [--fake]  start the twin stack with cameras, the detector and the sequencer
+#   fr3ballplace check                           find the ball and the support, plan every step (nothing moves)
+#   fr3ballplace run                             pick the ball, put it on the support, go home (Ctrl+C stops)
+#   fr3ballplace status                          what the camera sees, the demo, the commander
+#   fr3ballplace stop                            stop the demo, and the twin stack if start started it
+#   fr3ballplace logs                            follow the demo's output (--bg)
+#
+# start runs `fr3twin start --cameras --bg` (with its checks: robot reachable, nothing else holding
+# FCI), or uses a twin stack that already runs with cameras. Then it runs the detector and the
+# sequencer: in the foreground (Ctrl+C stops everything start started) or, with --bg, as the
+# systemd user unit "fr3ballplace". Without --live the commander cannot move the robot: run then
+# only has every step checked by it. --fake: ros2_control mock hardware, the robot is not contacted.
+set -uo pipefail
+
+FRANKA_WS="${FRANKA_ROS2_WS:-$HOME/workspace/franka_ros2_ws}"
+TWIN_WS="${FR3_TWIN_WS:-$HOME/fr3_ws}"
+UNIT=fr3ballplace
+STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fr3ballplace"
+STARTED_TWIN="$STATE_DIR/started_twin"   # exists while the twin stack is one that start started
+FR3TWIN="$(command -v fr3twin || echo "$HOME/.local/bin/fr3twin")"
+
+if [[ -t 1 ]]; then
+    RED=$'\e[31m' YEL=$'\e[33m' GRN=$'\e[32m' BLD=$'\e[1m' RST=$'\e[0m'
+else
+    RED="" YEL="" GRN="" BLD="" RST=""
+fi
+err()  { echo "${RED}error:${RST} $*" >&2; }
+warn() { echo "${YEL}warning:${RST} $*" >&2; }
+ok()   { echo "${GRN}ok:${RST} $*"; }
+die()  { err "$*"; exit 1; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+
+ros_env() {
+    local f
+    for f in /opt/ros/jazzy/setup.bash "$FRANKA_WS/install/setup.bash" "$TWIN_WS/install/setup.bash"; do
+        [[ -f "$f" ]] || die "$f not found"
+        set +u; source "$f"; set -u
+    done
+}
+ctl() { ros2 run fr3_ball_place ballctl "$@"; }
+
+twin_running() { systemctl --user is-active --quiet fr3twin 2>/dev/null || [[ -n "$(pgrep -f 'ros2 launch fr3_twin_bringu[p]')" ]]; }
+demo_pids() { pgrep -f "ros2 launch fr3_ball_plac[e]" || true; }
+demo_running() { systemctl --user is-active --quiet "$UNIT" 2>/dev/null || [[ -n "$(demo_pids)" ]]; }
+
+stop_twin_if_started() {
+    if [[ -f "$STARTED_TWIN" ]]; then
+        rm -f "$STARTED_TWIN"
+        "$FR3TWIN" stop
+    fi
+}
+
+# --- start ---------------------------------------------------------------------------------------
+cmd_start() {
+    local live=false bg=false fake=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --live) live=true ;;
+            --bg) bg=true ;;
+            --fake) fake=true ;;
+            -h|--help) usage; return 0 ;;
+            *) die "unknown option $1 (fr3ballplace --help)" ;;
+        esac
+        shift
+    done
+    demo_running && die "the demo is already running (fr3ballplace status / fr3ballplace stop)"
+    [[ -x "$FR3TWIN" ]] || die "fr3twin not found (deploy franka-digital-twin: ./run.sh deploy-robot)"
+    mkdir -p "$STATE_DIR"
+
+    if twin_running; then
+        ros_env
+        ros2 topic list 2>/dev/null | grep -qx /realsense/color/image_raw \
+            || die "a twin stack runs without cameras: fr3twin stop, then fr3ballplace start"
+        local st
+        st="$(ros2 run fr3_twin_commander twinctl status 2>/dev/null)"
+        if [[ "$live" == true ]] && grep -q "SIMULATION ONLY" <<<"$st"; then
+            die "the running twin stack is simulation only: fr3twin stop, then fr3ballplace start --live"
+        fi
+        ok "using the twin stack that is already running (with cameras)"
+        rm -f "$STARTED_TWIN"
+    else
+        local args=(start --cameras --bg)
+        [[ "$live" == true ]] && args+=(--live)
+        [[ "$fake" == true ]] && args+=(--fake)
+        "$FR3TWIN" "${args[@]}" || die "the twin stack did not start"
+        touch "$STARTED_TWIN"
+        ros_env
+    fi
+
+    echo "${BLD}Starting the ball-place demo${RST}: $([[ $live == true ]] && echo "${RED}LIVE: run moves the robot${RST}" || echo 'SIMULATION ONLY: run checks every step, nothing moves (--live to move)')"
+    local launch=(ros2 launch fr3_ball_place ball_place.launch.py allow_motion:="$live")
+    if [[ "$bg" == false ]]; then
+        echo "In another terminal: fr3ballplace check, fr3ballplace run. Ctrl+C here stops the demo."
+        set -m  # the launch keeps its own SIGINT handling; Ctrl+C reaches it through the trap
+        "${launch[@]}" &
+        local pid=$!
+        trap 'kill -INT $pid 2>/dev/null' INT TERM
+        wait "$pid"; wait "$pid" 2>/dev/null
+        trap - INT TERM
+        stop_twin_if_started
+        return 0
+    fi
+
+    systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+    local env=(-E FRANKA_ROS2_WS="$FRANKA_WS" -E FR3_TWIN_WS="$TWIN_WS") v
+    for v in ROS_DOMAIN_ID ROS_AUTOMATIC_DISCOVERY_RANGE ROS_STATIC_PEERS RMW_IMPLEMENTATION; do
+        [[ -n "${!v:-}" ]] && env+=(-E "$v=${!v}")
+    done
+    systemd-run --user --unit="$UNIT" --collect --quiet -p KillMode=mixed -p KillSignal=SIGINT -p TimeoutStopSec=15 \
+        "${env[@]}" \
+        bash -c "set +u; source /opt/ros/jazzy/setup.bash && source '$FRANKA_WS/install/setup.bash' \
+                 && source '$TWIN_WS/install/setup.bash' && exec ${launch[*]}" \
+        || die "systemd-run failed"
+    echo "Started in the background (systemd user unit $UNIT). Waiting for the ball and the support..."
+    if ctl wait-ready --timeout 30; then
+        echo "Next: fr3ballplace check, then fr3ballplace run. fr3ballplace stop stops everything."
+    else
+        warn "the camera does not see both objects yet; fr3ballplace status shows what it sees"
+    fi
+}
+
+# --- other commands -----------------------------------------------------------------------------
+need_demo() { demo_running || die "the demo is not running (fr3ballplace start)"; ros_env; }
+
+cmd_stop() {
+    if demo_running; then
+        ros_env
+        ctl stop >/dev/null 2>&1 || true   # stop a run first: the commander brakes and disarms
+        if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
+            systemctl --user stop "$UNIT"
+        else
+            local pid
+            for pid in $(demo_pids); do kill -INT "$pid" 2>/dev/null; done
+        fi
+        ok "demo stopped"
+    else
+        echo "the demo is not running"
+    fi
+    if [[ -f "$STARTED_TWIN" ]]; then
+        stop_twin_if_started
+    elif twin_running; then
+        echo "the twin stack keeps running (it was not started by fr3ballplace): fr3twin stop"
+    fi
+}
+
+cmd_status() {
+    if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
+        echo "demo:        running (background unit $UNIT)"
+    elif [[ -n "$(demo_pids)" ]]; then
+        echo "demo:        running (foreground)"
+    else
+        echo "demo:        not running"
+    fi
+    twin_running && echo "twin stack:  running$([[ -f "$STARTED_TWIN" ]] && echo ' (started by fr3ballplace)')" || echo "twin stack:  not running"
+    if demo_running || twin_running; then
+        ros_env
+        ctl status
+    fi
+}
+
+cmd_logs() {
+    if journalctl --user -u "$UNIT" -n 1 -q --no-pager >/dev/null 2>&1; then
+        exec journalctl --user -u "$UNIT" -f -n 100 -o cat
+    fi
+    die "no background demo logs (a foreground demo prints in its own terminal)"
+}
+
+case "${1:-}" in
+    start)  shift; cmd_start "$@" ;;
+    check)  need_demo; ctl check ;;
+    run)    need_demo; ctl run ;;
+    stop)   cmd_stop ;;
+    status) cmd_status ;;
+    logs)   cmd_logs ;;
+    -h|--help|help|"") usage ;;
+    *) err "unknown command $1"; usage; exit 2 ;;
+esac
