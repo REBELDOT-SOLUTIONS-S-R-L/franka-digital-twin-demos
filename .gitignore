@@ -3,3 +3,5 @@ __pycache__/
 *.etli
 logs/*.log
 site.env
+# recorded camera frames (pictures of the lab)
+data/

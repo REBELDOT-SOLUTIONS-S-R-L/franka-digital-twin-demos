@@ -1,18 +1,62 @@
 # fr3-ball-place
 
-The RealSense finds the yellow ball and the grey support on the table. Both are rendered in the twin,
-then the FR3 picks the ball and places it on the support.
+The RealSense finds the yellow ball and the grey support (an upright tube) on the table, the twin draws
+both, and the FR3 picks the ball and puts it on the support.
 
-**Status:** not implemented yet.
+## How it works
 
-## Plan
+- **Detector** (`ball_place_detector`, robot PC): lifts the colour + aligned depth image into the robot base
+  frame with the calibrated camera pose and fits the table plane. Ball = yellow blob, sized from its pixel
+  width. Support = grey object 5–25 cm tall standing on the table, axis from its top rim. Median of the
+  last 7 frames. Publishes `/ball_place/detections` (JSON) and `/twin/objects`, which the twin draws.
+  Live: 60 / 60 frames detected, ~1 mm standard deviation, ~30 ms per frame.
+- **Sequencer** (`ball_place`): gripper pointing down: above the ball → down → close → lift → above the
+  support → down → open → retreat. The ball is released 4 mm above where it rests on the rim. Vertical
+  moves are split until they stay within 6 mm of a straight line. IK and checks use the commander's own
+  model and planner, plus hand clearance from the support (and from the ball until it is grasped). Each
+  step then goes to the commander as a goal, is planned and checked again there, and executed.
+  The detection is taken once, at the start (during the run the arm hides the objects).
 
-1. **Detect:** RealSense colour + aligned depth → ball and support positions in the robot base frame.
-2. **Render:** spawn the ball and the support in the twin scene at the detected poses; update while they move.
-3. **Pick and place:** approach, grasp, lift, move over the support, lower, release, retract. Every motion goes
-   through the twin's commander (Plan → Execute, gripper open/close), so its checks still apply.
+## Safety
 
-## Needs
+- The robot moves only with `fr3twin start --live` **and** `allow_motion:=true`. With a dry-run commander,
+  `~/run` sends every step to the commander for planning, and nothing moves.
+- The commander does not know the ball or the support; only the sequencer's clearance check does.
+- `/ball_place/stop` or the twin's STOP stops the robot.
+- Tested against `mock_robot` only, not on the real robot.
 
-- `franka-digital-twin` next to this repo, with the twin running.
-- On the robot PC: `fr3twin start --cameras` (add `--live` to move the real arm).
+## Run
+
+On the robot PC:
+```bash
+fr3twin start --cameras                                  # + --live only when the robot may move
+ros2 launch fr3_ball_place ball_place.launch.py          # + allow_motion:=true with --live
+ros2 service call /ball_place/check std_srvs/srv/Trigger # plan only
+ros2 service call /ball_place/run std_srvs/srv/Trigger
+ros2 service call /ball_place/stop std_srvs/srv/Trigger
+```
+On the workstation, `./run.sh gui` in `franka-digital-twin` shows the ball, the support and the arm.
+
+## Setup
+
+```bash
+./deploy.sh     # after franka-digital-twin's ./run.sh deploy-robot; uses its site.env
+```
+
+## Test without the robot
+
+Record a frame on the robot PC (`ros2 run fr3_ball_place record --ros-args -p file:=frame.npz`) into
+`data/` (git-ignored), then:
+```bash
+PYTHONPATH=fr3_ball_place:../../franka-digital-twin/robot_side/fr3_twin_commander python3 -m pytest fr3_ball_place/test -q
+```
+Whole chain with the mock robot (any domain but 0), built in a workspace with `fr3_twin_commander`:
+```bash
+export ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+ros2 run fr3_twin_commander mock_robot &
+ros2 run fr3_twin_commander commander --ros-args -r __node:=twin_commander -p dry_run:=false \
+    --params-file $(ros2 pkg prefix fr3_twin_commander)/share/fr3_twin_commander/config/commander.yaml &
+ros2 run fr3_ball_place replay --ros-args -p file:=data/frame.npz &
+ros2 launch fr3_ball_place ball_place.launch.py allow_motion:=true
+```
+The twin joins with `ROS_DOMAIN_ID=77 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ./run.sh gui`.

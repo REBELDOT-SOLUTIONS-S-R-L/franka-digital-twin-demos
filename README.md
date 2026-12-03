@@ -2,7 +2,7 @@
 
 Demos built on [franka-digital-twin](https://github.com/REBELDOT-SOLUTIONS-S-R-L/franka-digital-twin):
 the twin provides the Isaac Sim scene, the mirrored robot, the cameras and the checked commander that
-moves the real arm. Clone both next to each other:
+moves the real arm. Demos draw what they see in the twin on `/twin/objects`. Clone both next to each other:
 
 ```
 IsaacTasks/
