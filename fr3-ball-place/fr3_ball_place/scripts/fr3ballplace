@@ -4,6 +4,7 @@
 #   fr3ballplace start [--live] [--bg] [--fake]  start the twin stack with cameras, the detector and the sequencer
 #   fr3ballplace check                           find the ball and the support, plan every step (nothing moves)
 #   fr3ballplace run                             pick the ball, put it on the support, go home (Ctrl+C stops)
+#   fr3ballplace home                            straight up, then the ready pose (after a stopped run)
 #   fr3ballplace status                          what the camera sees, the demo, the commander
 #   fr3ballplace stop                            stop the demo, and the twin stack if start started it
 #   fr3ballplace logs                            follow the demo's output (--bg)
@@ -172,6 +173,7 @@ case "${1:-}" in
     start)  shift; cmd_start "$@" ;;
     check)  need_demo; ctl check ;;
     run)    need_demo; ctl run ;;
+    home)   need_demo; ctl home ;;
     stop)   cmd_stop ;;
     status) cmd_status ;;
     logs)   cmd_logs ;;

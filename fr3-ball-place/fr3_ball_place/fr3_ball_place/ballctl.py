@@ -4,6 +4,7 @@
   ballctl wait-ready    wait until the ball and the support are detected steadily
   ballctl check         plan the whole sequence; nothing moves
   ballctl run           run it and follow the steps (Ctrl+C stops the robot)
+  ballctl home          straight up, then the ready pose (e.g. after a stopped run)
   ballctl stop          stop the sequence and the commander
 """
 
@@ -82,14 +83,16 @@ def print_status(c: Ctl) -> None:
               + ("SIMULATION ONLY" if c.cmd.get("dry_run") else "LIVE (can move the robot)"))
 
 
-def run(c: Ctl) -> int:
-    res = c.call("run")
+def run(c: Ctl, service: str = "run") -> int:
+    res = c.call(service)
     if res is None:
-        print("no answer from /ball_place/run (fr3ballplace start)", file=sys.stderr)
+        print(f"no answer from /ball_place/{service} (fr3ballplace start)", file=sys.stderr)
         return 1
     print(res.message)
     if not res.success:
         return 1
+    if res.message == "already home":
+        return 0
     last = None
     try:
         while True:
@@ -112,7 +115,7 @@ def run(c: Ctl) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cmd", choices=["status", "wait-ready", "check", "run", "stop"])
+    parser.add_argument("cmd", choices=["status", "wait-ready", "check", "run", "home", "stop"])
     parser.add_argument("--timeout", type=float, default=30.0, help="wait-ready: seconds")
     args, ros_args = parser.parse_known_args()
     # Ctrl+C is ours: rclpy's handler would shut the context down before run() can send the stop.
@@ -139,6 +142,8 @@ def main() -> None:
         elif args.cmd == "run":
             c.wait(c.ready, 10.0)
             code = run(c)
+        elif args.cmd == "home":
+            code = run(c, "home")
         elif args.cmd == "stop":
             res = c.call("stop", 5.0)
             print(res.message if res else "the demo is not running")

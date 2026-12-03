@@ -33,6 +33,7 @@ APPROACH = 0.10               # m above the grasp / release pose
 CARRY_CLEARANCE = 0.05        # m: ball bottom above the support's top while carrying
 RELEASE_GAP = 0.003           # m: ball bottom above the support's top when released
 HOME = np.array([0.0, -0.785398, 0.0, -2.356194, 0.0, 1.570796, 0.785398])  # FR3 ready pose
+HOME_UP_Z = 0.25              # m: going home from lower, the TCP first rises straight to this height
 OBJECT_MARGIN = 0.01          # m: hand / fingers clearance from the objects (outside the grasp)
 LINE_TOLERANCE = 0.006        # m: vertical moves stay this close to the straight line
 IK_TOLERANCE = (0.001, 0.01)  # m, rad
@@ -92,8 +93,38 @@ class BallPlaceTask:
 
     # ------------------------------------------------------------------ internals
 
+    def plan_home(self, q_now, finger: float):
+        """Back to HOME from wherever the arm stopped: straight up to HOME_UP_Z first if the TCP is
+        lower (keeping its orientation), then a joint move. Objects are not known here: going up
+        first keeps the hand clear of what it was working on."""
+        q = np.asarray(q_now, float)
+        steps: list[Step] = []
+        T = self.model.tcp(q)
+        if T[2, 3] < HOME_UP_Z:
+            up = T.copy()
+            up[2, 3] = HOME_UP_Z
+            q_up = self._ik(up[:3, 3], up[:3, :3], q)
+            parts = None if q_up is None else self._line(q, q_up, up[:3, :3])
+            if parts is None:
+                return [], "cannot move straight up from here: move the arm by hand (freedrive) or with the twin"
+            for k, qg in enumerate(parts):
+                plan = plan_motion(self.model, q, qg, self.limits, self.pairs, finger=finger)
+                if not plan.ok:
+                    return [], f"up: {plan.reason}"
+                steps.append(Step("up" if len(parts) == 1 else f"up ({k + 1}/{len(parts)})", qg, None, plan.duration))
+                q = qg
+        if float(np.max(np.abs(HOME - q))) > 1e-3:
+            plan = plan_motion(self.model, q, HOME, self.limits, self.pairs, finger=finger)
+            if not plan.ok:
+                return [], f"home: {plan.reason}"
+            steps.append(Step("home", HOME.copy(), None, plan.duration))
+        return steps, "" if steps else "already home"
+
     def _ik(self, xyz, yaw, seed):
-        q, ep, er = self.model.ik(top_down(xyz, yaw), seed, iterations=200, margin=0.06)
+        """IK for the TCP at xyz, pointing down with this yaw (or with rotation matrix `yaw`)."""
+        R = np.asarray(yaw, float)
+        target = top_down(xyz, float(yaw)) if R.ndim == 0 else np.r_[np.c_[R, xyz], [[0, 0, 0, 1]]]
+        q, ep, er = self.model.ik(target, seed, iterations=200, margin=0.06)
         return q if ep < IK_TOLERANCE[0] and er < IK_TOLERANCE[1] else None
 
     def _chain(self, q, finger, yaw, poses):

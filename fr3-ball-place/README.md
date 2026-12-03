@@ -15,7 +15,9 @@ both, and the FR3 picks the ball, puts it on top of the support and goes home.
   go with its bottom 3 mm above the support's top. Vertical moves are split until they stay within 6 mm
   of a straight line. IK and checks use the commander's own
   model and planner, plus hand clearance from the support (and from the ball until it is grasped). Each
-  step then goes to the commander as a goal, is planned and checked again there, and executed.
+  step then goes to the commander as a goal, is planned and checked again there, and executed. After
+  each move the arm gets up to 1.5 s to settle; the run stops if the TCP ends more than 5 mm (or a
+  joint more than 0.05 rad) from the goal.
   The detection is taken once, at the start (during the run the arm hides the objects).
 
 ## Run
@@ -25,6 +27,7 @@ On the robot PC (`fr3ballplace`, like `fr3twin`):
 fr3ballplace start [--live] [--bg]   # twin stack with cameras (fr3twin's checks) + detector + sequencer
 fr3ballplace check                   # find the ball and the support, plan every step; nothing moves
 fr3ballplace run                     # pick, place, go home; Ctrl+C stops the robot
+fr3ballplace home                    # after a stopped run: straight up, then the ready pose
 fr3ballplace status | stop | logs
 ```
 `start` uses a twin stack that already runs with cameras, or starts one (`fr3twin start --cameras --bg`)

@@ -4,6 +4,7 @@ Services (namespace ~ = /ball_place):
   ~/check  std_srvs/Trigger  plan the whole sequence from the robot's current pose and the latest
                              steady detection; nothing is sent to the commander
   ~/run    std_srvs/Trigger  plan, then send it step by step: goal -> commander plan -> execute
+  ~/home   std_srvs/Trigger  from wherever the arm is: straight up, then the ready pose
   ~/stop   std_srvs/Trigger  stop the sequence and the commander (it brakes and disarms)
   ~/status std_msgs/String   JSON {"state", "step", "steps", "message"} (out, transient local)
 
@@ -39,6 +40,11 @@ from fr3_twin_commander.kinematics import ARM_JOINTS, FINGER_JOINT
 from .task import BallPlaceTask, load_model
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+# Where the arm must end each step (the arm controller leaves ~0.01 rad that fades as it settles).
+SETTLED = 0.005          # rad: settled; no wait beyond this
+SETTLE_TIME = 1.5        # s to wait for it
+TCP_TOLERANCE = 0.005    # m: a farther TCP stops the run (the gripper has ~1 cm of slack around the ball)
+JOINT_TOLERANCE = 0.05   # rad: any joint farther stops the run
 
 
 class Stopped(Exception):
@@ -66,6 +72,7 @@ class Sequencer(Node):
         self.status_pub = self.create_publisher(String, "~/status", LATCHED)
         self.create_service(Trigger, "~/check", self._on_check, callback_group=group)
         self.create_service(Trigger, "~/run", self._on_run, callback_group=group)
+        self.create_service(Trigger, "~/home", self._on_home, callback_group=group)
         self.create_service(Trigger, "~/stop", self._on_stop, callback_group=group)
         self.state, self.step, self.steps, self.message = "idle", "", 0, "ready"
         self.thread, self.stop_flag = None, threading.Event()
@@ -126,6 +133,18 @@ class Sequencer(Node):
 
     # ------------------------------------------------------------------ run
     def _on_run(self, req, res):
+        return self._start(res, self._plan, "done: the ball is on the support, the robot is home")
+
+    def _on_home(self, req, res):
+        def plan():
+            st = self.cstatus
+            if st is None or st.get("robot_q") is None:
+                return [], f"no robot joints from {self.ns}"
+            finger = st.get("finger") if st.get("finger") is not None else 0.04
+            return self.task.plan_home(np.array(st["robot_q"]), finger)
+        return self._start(res, plan, "done: the robot is home")
+
+    def _start(self, res, plan, done_message: str):
         if self.state == "running":
             res.success, res.message = False, "already running"
             return res
@@ -135,14 +154,14 @@ class Sequencer(Node):
                                                "allow_motion:=true to let the demo run it")
             self._publish(res.message, warn=True)
             return res
-        steps, why = self._plan()
+        steps, why = plan()
         if not steps:
-            res.success, res.message = False, f"cannot plan: {why}"
-            self._publish(res.message, warn=True)
+            res.success, res.message = why == "already home", why if why == "already home" else f"cannot plan: {why}"
+            self._publish(res.message, warn=not res.success)
             return res
         self.stop_flag.clear()
         self.state, self.steps, self.step = "running", len(steps), ""
-        self.thread = threading.Thread(target=self._run, args=(steps, bool(st.get("dry_run"))), daemon=True)
+        self.thread = threading.Thread(target=self._run, args=(steps, bool(st.get("dry_run")), done_message), daemon=True)
         self.thread.start()
         res.success, res.message = True, f"running {len(steps)} steps" + (" (commander in DRY RUN: nothing moves)" if st.get("dry_run") else "")
         self._publish(res.message)
@@ -155,11 +174,20 @@ class Sequencer(Node):
         res.success, res.message = True, "stopped"
         return res
 
-    def _run(self, steps, dry_run: bool):
+    def _run(self, steps, dry_run: bool, done_message: str):
         try:
             if (self.cstatus or {}).get("mode") not in (None, self.cstatus.get("twin_mode", "twin")):
-                self._call("mode/twin", Trigger.Request())
-                self._wait(lambda: self.cstatus.get("mode") == self.cstatus.get("twin_mode", "twin"), 8.0, "switch to twin mode")
+                asked = time.monotonic()
+                ok, msg = self._call("mode/twin", Trigger.Request())
+                if not ok:
+                    raise RuntimeError(f"switch to twin mode: {msg}")
+                twin = self.cstatus.get("twin_mode", "twin")
+                self._wait(lambda: self.cstatus.get("mode") == twin or (
+                    self.cstatus_time > asked and "FAILED" in self.cstatus.get("message", "")),
+                           8.0, "the switch to twin mode")
+                if self.cstatus.get("mode") != twin:
+                    raise RuntimeError(f"{self.cstatus.get('message')}. Is the robot stopped? Release its stop "
+                                       "button (Desk: execution mode), then run again")
             ok, msg = self._call("arm", SetBool.Request(data=True))
             if not ok:
                 raise RuntimeError(f"arm: {msg}")
@@ -168,7 +196,7 @@ class Sequencer(Node):
                 self._publish(f"step {self.step}")
                 self._do(step, f"ball_place-{k + 1}", dry_run)
             self.state = "done"
-            self._publish("done: the ball is on the support, the robot is home" if not dry_run else
+            self._publish(done_message if not dry_run else
                           "dry run done: every step was planned and accepted by the commander; nothing moved")
         except Stopped:
             self.state = "stopped"
@@ -217,9 +245,27 @@ class Sequencer(Node):
         if self.cstatus.get("state") != "armed":
             raise RuntimeError(self.cstatus.get("message", "motion did not finish"))
         if step.finger is None:
-            err = float(np.max(np.abs(np.array(self.cstatus["robot_q"]) - step.q)))
-            if err > 0.01:
-                raise RuntimeError(f"robot ended {err:.3f} rad from the goal")
+            self._check_arrival(step)
+
+    def _check_arrival(self, step):
+        """The arm is where the step wanted it. The arm controller ends a motion with a small
+        residual that fades as the arm settles, so wait for it, then judge by the TCP (what
+        matters for the grasp), not by single joints."""
+        q_goal = np.asarray(step.q, float)
+        err = lambda: np.abs(np.array(self.cstatus["robot_q"]) - q_goal)  # noqa: E731
+        end = time.monotonic() + SETTLE_TIME
+        while float(err().max()) > SETTLED and time.monotonic() < end:
+            if self.stop_flag.is_set():
+                raise Stopped()
+            time.sleep(0.05)
+        e = err()
+        q = np.array(self.cstatus["robot_q"])
+        tcp = float(np.linalg.norm(self.model.tcp(q)[:3, 3] - self.model.tcp(q_goal)[:3, 3]))
+        where = f"{tcp * 1000:.1f} mm (TCP) / {e.max():.3f} rad (fr3_joint{int(e.argmax()) + 1}) from the goal"
+        if tcp > TCP_TOLERANCE or e.max() > JOINT_TOLERANCE:
+            raise RuntimeError(f"robot ended {where}")
+        if e.max() > SETTLED:
+            self.get_logger().info(f"{step.name}: ended {where}; within tolerance, continuing")
 
     # ------------------------------------------------------------------ helpers
     def _wait(self, cond, timeout: float, what: str):
