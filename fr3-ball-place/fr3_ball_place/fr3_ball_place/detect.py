@@ -4,8 +4,8 @@ Input: colour image (RGB), depth aligned to it (m), intrinsics K and base_T_cam 
 frame in the robot base frame, from the hand-eye calibration). Every pixel is lifted to the base
 frame and heights are measured from a plane fitted to the table (it reads 0-2 cm off z = 0).
 
-- Ball: yellow pixels (HSV) on the table. Its size comes from the pixel width at its depth; the
-  camera sees the front half, whose centroid lies r/2 in front of the centre.
+- Ball: yellow pixels (HSV) on the table. Its size comes from the pixel width at its depth; its
+  centre is where the ray through the blob's middle is one radius above the table.
 - Support: a cluster of points standing out of the table (not the ball, not the robot's base, no
   flying pixels from depth edges) that touches the table, is 5-25 cm tall, narrow and grey. Its axis
   is the centroid of its top rim, which the camera, looking down, sees all round.
@@ -81,8 +81,10 @@ def _horizontal_view_dir(cam: np.ndarray, p: np.ndarray) -> np.ndarray:
     return d / (np.linalg.norm(d) or 1.0)
 
 
-def detect(color: np.ndarray, depth: np.ndarray, K: np.ndarray, base_T_cam: np.ndarray):
-    """(Ball | None, Support | None, debug masks) for one frame. depth in metres."""
+def detect(color: np.ndarray, depth: np.ndarray, K: np.ndarray, base_T_cam: np.ndarray, depth_scale: float = 1.0):
+    """(Ball | None, Support | None, debug masks) for one frame. depth in metres, as the camera
+    reports it; depth_scale is the calibration's correction (base_T_cam was solved with it)."""
+    depth = depth * depth_scale
     P = lift(depth, K, base_T_cam)
     cam = base_T_cam[:3, 3]
     valid = np.isfinite(P[..., 2])
@@ -98,7 +100,7 @@ def detect(color: np.ndarray, depth: np.ndarray, K: np.ndarray, base_T_cam: np.n
     yellow = cv2.inRange(hsv, BALL_HSV[0], BALL_HSV[1]).astype(bool)
 
     ball = None
-    n, lab, st, _ = cv2.connectedComponentsWithStats((yellow & on_table).astype(np.uint8))
+    n, lab, st, cen = cv2.connectedComponentsWithStats((yellow & on_table).astype(np.uint8))
     best = None
     for i in range(1, n):
         m = lab == i
@@ -113,9 +115,13 @@ def detect(color: np.ndarray, depth: np.ndarray, K: np.ndarray, base_T_cam: np.n
         if not BALL_DIAMETER[0] <= diameter <= BALL_DIAMETER[1]:
             continue
         r = diameter / 2.0
-        mean = p.mean(0)
-        view = (mean - cam) / np.linalg.norm(mean - cam)
-        centre = mean + view * r / 2.0
+        # The centre lies on the ray through the blob's middle, one radius above the table. (Depth
+        # on the curved surface is noisy at its edges and pulled the estimate ~8 mm off.)
+        ray = base_T_cam[:3, :3] @ np.array([(cen[i, 0] - K[0, 2]) / K[0, 0], (cen[i, 1] - K[1, 2]) / K[1, 1], 1.0])
+        centre = np.median(p, 0)
+        for _ in range(3):
+            z = plane[0] * centre[0] + plane[1] * centre[1] + plane[2] + r
+            centre = cam + ray * (z - cam[2]) / ray[2]
         if best is None or st[i, 4] > best.pixels:
             best = Ball(centre, r, int(st[i, 4]))
     ball = best

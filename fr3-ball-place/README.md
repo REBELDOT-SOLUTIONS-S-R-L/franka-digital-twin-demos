@@ -6,19 +6,23 @@ both, and the FR3 picks the ball, puts it on top of the support and goes home.
 ## How it works
 
 - **Detector** (`ball_place_detector`, robot PC): lifts the colour + aligned depth image into the robot base
-  frame with the calibrated camera pose and fits the table plane. Ball = yellow blob, sized from its pixel
-  width. Support = grey object 5–25 cm tall standing on the table, axis from its top rim. Median of the
-  last 7 frames. Publishes `/ball_place/detections` (JSON) and `/twin/objects`, which the twin draws.
-  Live: 60 / 60 frames detected, ~1 mm standard deviation, ~30 ms per frame.
-- **Sequencer** (`ball_place`): gripper pointing down: above the ball → down → close → lift → above the
-  support → down → open → retreat → home (ready pose). The ball sits on top of the support: it is let
-  go with its bottom 3 mm above the support's top. Vertical moves are split until they stay within 6 mm
-  of a straight line. IK and checks use the commander's own
-  model and planner, plus hand clearance from the support (and from the ball until it is grasped). Each
-  step then goes to the commander as a goal, is planned and checked again there, and executed. After
-  each move the arm gets up to 1.5 s to settle; the run stops if the TCP ends more than 5 mm (or a
-  joint more than 0.05 rad) from the goal.
-  The detection is taken once, at the start (during the run the arm hides the objects).
+  frame with the calibrated camera pose (and the calibration's depth scale) and fits the table plane.
+  Ball = yellow blob; its centre is on the ray through the blob, one radius above the table. Support = grey
+  object 5–25 cm tall standing on the table, axis from its top rim. Median of the last 7 frames. Publishes
+  `/ball_place/detections` (JSON) and `/twin/objects`, which the twin draws.
+- **Sequencer** (`ball_place`): look at the support → look at the ball → above the ball → down → close →
+  lift → above the support → down → open → retreat → home (ready pose).
+  - *Look:* the arm hovers with the wrist camera aimed at each object (~30 cm away) and corrects the
+    RealSense position (ball: yellow blob; support: best-fitting silhouette). The rest is then re-planned.
+    Without a usable wrist image it keeps the RealSense position and says so.
+  - The gripper points down. The ball is let go with its bottom 3 mm above the support's top. Vertical moves
+    are split until they stay within 6 mm of a straight line.
+  - IK and checks use the commander's model and planner, plus hand clearance from the support and the ball.
+    Each step then goes to the commander, is checked again there, and executed.
+  - After each move the arm gets 1.5 s to settle; the run stops if the TCP is more than 5 mm (or a joint
+    0.05 rad) from the goal. It also stops if the gripper does not open, or closes on nothing.
+- **Reach:** straight down works for objects 0.32–0.55 m from the robot's base. Closer, joint 4 runs into
+  its limit on the way down.
 
 ## Run
 
@@ -40,7 +44,7 @@ and stops it again on `fr3ballplace stop` or Ctrl+C. On the workstation, `./run.
   and `run` has every step planned and checked by it.
 - The commander does not know the ball or the support; only the sequencer's clearance check does.
 - Ctrl+C during `run`, `fr3ballplace stop`, the twin's STOP or the robot's stop button stop the robot.
-- Tested against `mock_robot` and `--fake`, not on the real robot.
+- Tested against `mock_robot` (with rendered wrist images) and `--fake`; one real run before the wrist-camera step.
 
 ## Setup
 

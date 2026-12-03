@@ -2,6 +2,8 @@
 
 Steps (gripper pointing straight down, the same yaw throughout):
   open        gripper fully open (if it is not)
+  look at support / look at ball   (with the wrist camera) hover with the camera aimed at each
+              object, so the sequencer can refine its position and re-plan the rest
   above ball  APPROACH above the ball's centre
   down        TCP at the ball's centre (fingers around its equator)
   grasp       close the gripper
@@ -25,10 +27,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from fr3_twin_commander.kinematics import TCP_LINK as TCP
 from fr3_twin_commander.kinematics import FR3Model, self_collision_pairs
 from fr3_twin_commander.planner import Limits, plan_motion
 
-OPEN, CLOSED = 0.04, 0.0      # m per finger
+OPEN, CLOSED = 0.0395, 0.0    # m per finger (franka_gripper refuses more than its max width, ~79.8 mm)
 APPROACH = 0.10               # m above the grasp / release pose
 CARRY_CLEARANCE = 0.05        # m: ball bottom above the support's top while carrying
 RELEASE_GAP = 0.003           # m: ball bottom above the support's top when released
@@ -37,6 +40,8 @@ HOME_UP_Z = 0.25              # m: going home from lower, the TCP first rises st
 OBJECT_MARGIN = 0.01          # m: hand / fingers clearance from the objects (outside the grasp)
 LINE_TOLERANCE = 0.006        # m: vertical moves stay this close to the straight line
 IK_TOLERANCE = (0.001, 0.01)  # m, rad
+IK_MARGIN = 0.052             # rad inside the joint limits: just inside the commander's 0.05 (objects close to
+                              # the base need joint 4 almost at its limit on the way down)
 YAWS = np.radians(np.arange(-90, 91, 15))
 HAND_LINKS = ["fr3_link7", "fr3_hand", "fr3_leftfinger", "fr3_rightfinger"]
 
@@ -47,6 +52,7 @@ class Step:
     q: np.ndarray
     finger: float | None      # gripper goal of this step (None: keep)
     duration: float = 0.0
+    look: str | None = None   # "support" / "ball": refine that object's position with the wrist camera here
 
 
 def top_down(xyz, yaw: float) -> np.ndarray:
@@ -61,10 +67,21 @@ def top_down(xyz, yaw: float) -> np.ndarray:
 class BallPlaceTask:
     def __init__(self, model: FR3Model, pairs, limits: Limits | None = None):
         self.model, self.pairs, self.limits = model, pairs, limits or Limits()
+        self.tcp_T_cam = None  # wrist camera in the TCP frame (set_wrist_camera); None: no look steps
+        self.yaw = 0.0
+
+    def set_wrist_camera(self, flange_T_cam: np.ndarray) -> None:
+        """The wrist camera's pose on the flange (fr3_link8), from its hand-eye calibration."""
+        self.flange_T_cam = np.asarray(flange_T_cam, float)
+        poses = self.model.fk(HOME)
+        self.tcp_T_cam = np.linalg.inv(poses[TCP]) @ poses["fr3_link8"] @ self.flange_T_cam
 
     # ------------------------------------------------------------------ public
-    def plan(self, q_now, finger_now: float, ball_c, ball_r: float, sup_top, sup_r: float, sup_h: float):
-        """(steps, "") or ([], why not). Positions in the robot base frame (m)."""
+    def plan(self, q_now, finger_now: float, ball_c, ball_r: float, sup_top, sup_r: float, sup_h: float,
+             look: bool = True, yaw: float | None = None):
+        """(steps, "") or ([], why not). Positions in the robot base frame (m). With look (and a wrist
+        camera) the steps start with the two look poses; yaw: try this gripper yaw first."""
+        from .wrist import look_tcp
         ball_c, sup_top = np.asarray(ball_c, float), np.asarray(sup_top, float)
         release = sup_top + [0.0, 0.0, ball_r + RELEASE_GAP]  # ball centre when it is let go
         carry_z = max(ball_c[2] + APPROACH, release[2] + CARRY_CLEARANCE + APPROACH * 0.5)
@@ -76,17 +93,20 @@ class BallPlaceTask:
             "down to release": (release, None),
             "retreat": (np.r_[release[:2], carry_z], None),
         }
+        self.look = look and self.tcp_T_cam is not None
+        self._look_targets = {"look at support": sup_top, "look at ball": ball_c}
+        self._look_z, self._look_tcp = carry_z, look_tcp
         self.objects = {"ball": (ball_c, ball_r), "support": (sup_top, sup_r, sup_h)}
         # Start from the hand's current yaw (least wrist rotation); the gripper is symmetric, so
         # +-90 deg around it covers every grasp. First yaw whose whole chain passes wins.
         R = self.model.tcp(np.asarray(q_now, float))[:3, :3]
-        yaw_now = float(np.arctan2(R[1, 0], R[0, 0]))
+        yaw_now = float(np.arctan2(R[1, 0], R[0, 0])) if yaw is None else yaw
         why = "no yaw gives a reachable top-down grasp"
         for offset in sorted(YAWS, key=abs):
-            yaw = (yaw_now + offset + np.pi / 2) % np.pi - np.pi / 2
-            steps, problem = self._chain(np.asarray(q_now, float), finger_now, yaw, poses)
+            y = (yaw_now + offset + np.pi / 2) % np.pi - np.pi / 2
+            steps, problem = self._chain(np.asarray(q_now, float), finger_now, y, poses)
             if steps:
-                self.yaw = yaw
+                self.yaw = y
                 return steps, ""
             why = problem
         return [], why
@@ -124,7 +144,7 @@ class BallPlaceTask:
         """IK for the TCP at xyz, pointing down with this yaw (or with rotation matrix `yaw`)."""
         R = np.asarray(yaw, float)
         target = top_down(xyz, float(yaw)) if R.ndim == 0 else np.r_[np.c_[R, xyz], [[0, 0, 0, 1]]]
-        q, ep, er = self.model.ik(target, seed, iterations=200, margin=0.06)
+        q, ep, er = self.model.ik(target, seed, iterations=200, margin=IK_MARGIN)
         return q if ep < IK_TOLERANCE[0] and er < IK_TOLERANCE[1] else None
 
     def _chain(self, q, finger, yaw, poses):
@@ -132,7 +152,8 @@ class BallPlaceTask:
         if finger < OPEN - 0.002:
             steps.append(Step("open", q.copy(), OPEN))
             finger = OPEN
-        sequence = [("above ball", None, "transit"), ("down to the ball", None, "line"), ("grasp", CLOSED, None),
+        sequence = [("look at support", None, "look"), ("look at ball", None, "look")] if self.look else []
+        sequence += [("above ball", None, "transit"), ("down to the ball", None, "line"), ("grasp", CLOSED, None),
                     ("lift", None, "line"), ("above support", None, "transit"), ("down to release", None, "line"),
                     ("release", OPEN, None), ("retreat", None, "line"), ("home", None, "joints")]
         holding = False
@@ -144,26 +165,35 @@ class BallPlaceTask:
                 continue
             if move == "joints":
                 q_goal = HOME.copy()
+            elif move == "look":
+                R = top_down([0, 0, 0], yaw)[:3, :3]
+                xyz = self._look_tcp(self._look_targets[name], self._look_z, R, self.tcp_T_cam)
+                q_goal = self._ik(xyz, yaw, q)
+                if q_goal is None:
+                    return [], f"{name}: no IK solution for {np.round(xyz, 3).tolist()} at yaw {np.degrees(yaw):.0f} deg"
             else:
                 xyz = poses[name][0]
                 q_goal = self._ik(xyz, yaw, q)
                 if q_goal is None:
-                    return [], f"{name}: no IK solution for {np.round(xyz, 3).tolist()} at yaw {np.degrees(yaw):.0f} deg"
+                    return [], (f"{name}: cannot reach {np.round(xyz, 3).tolist()} with the gripper pointing down "
+                                f"({np.hypot(*xyz[:2]):.2f} m from the base; 0.32-0.55 m works)")
             if move == "joints" and float(np.max(np.abs(q_goal - q))) < 1e-3:
                 continue  # already home
             parts = self._line(q, q_goal, yaw) if move == "line" else [q_goal]
             if parts is None:
-                return [], f"{name}: cannot keep the vertical move straight"
+                d = float(np.hypot(*self.model.tcp(q_goal)[:2, 3]))
+                return [], (f"{name}: cannot go straight down {d:.2f} m from the robot's base (joint 4 at its limit): "
+                            f"move the object farther out (0.32-0.55 m from the base works)")
             for k, qg in enumerate(parts):
                 plan = plan_motion(self.model, q, qg, self.limits, self.pairs, finger=finger)
                 if not plan.ok:
                     return [], f"{name}: {plan.reason}"
-                hit = self._object_hit(plan.positions, finger, ball=not holding and name == "above ball",
+                hit = self._object_hit(plan.positions, finger, ball=not holding and move in ("transit", "look"),
                                        ball_on_support=name == "home")
                 if hit:
                     return [], f"{name}: {hit}"
                 label = name if len(parts) == 1 else f"{name} ({k + 1}/{len(parts)})"
-                steps.append(Step(label, qg, None, plan.duration))
+                steps.append(Step(label, qg, None, plan.duration, look=name.split()[-1] if move == "look" else None))
                 q = qg
         return steps, ""
 

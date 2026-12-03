@@ -9,8 +9,11 @@ Services (namespace ~ = /ball_place):
   ~/status std_msgs/String   JSON {"state", "step", "steps", "message"} (out, transient local)
 
 Every step goes to the commander as a joint goal (~/goal), so its checks apply again and the
-twin shows the robot moving. The detection is taken once, when the run starts: during the run
-the arm hides the objects from the camera.
+twin shows the robot moving. The RealSense detection is taken once, when the run starts (during
+the run the arm hides the objects from it). Then, if the wrist camera is available (its image,
+camera_info and TF fr3_link8 -> wrist_camera_optical_frame), the arm hovers with it aimed at the
+support and at the ball, refines both positions from close up (wrist.py) and re-plans the rest of
+the sequence. Without a usable wrist image the RealSense positions are kept (logged).
 
 The commander decides whether anything moves: in a dry run it answers "DRY RUN" and the robot
 stays still, so ~/run then only checks (like ~/check). With a commander that can move the robot,
@@ -24,20 +27,24 @@ import os
 import threading
 import time
 
+import cv2
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import JointState
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, CompressedImage, JointState
 from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger
+from tf2_ros import Buffer, TransformListener
 
 from fr3_twin_commander.kinematics import ARM_JOINTS, FINGER_JOINT
 
-from .task import BallPlaceTask, load_model
+from . import wrist
+from .detect import quat_matrix
+from .task import OPEN, BallPlaceTask, load_model
 
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 # Where the arm must end each step (the arm controller leaves ~0.01 rad that fades as it settles).
@@ -58,10 +65,22 @@ class Sequencer(Node):
         self.ns = p("commander", "/twin_commander").value
         self.allow_motion = p("allow_motion", False).value
         self.detection_timeout = p("detection_timeout", 1.0).value
+        self.check_grasp = p("check_grasp", True).value  # false for mock_robot, whose gripper closes on nothing
         share = get_package_share_directory("fr3_twin_commander")
         self.model, pairs = load_model(os.path.join(share, "urdf", "fr3.urdf"), os.path.join(share, "urdf", "fr3.srdf"))
         self.task = BallPlaceTask(self.model, pairs)
         group = ReentrantCallbackGroup()
+        # Wrist camera (refinement before the grasp); look:=false skips it.
+        self.use_wrist = p("look", True).value
+        self.wrist_frame = p("wrist_frame", "wrist_camera_optical_frame").value
+        self.wrist_img, self.wrist_K, self.wrist_D = None, None, None
+        self.tf = Buffer()
+        TransformListener(self.tf, self)
+        self.create_subscription(CompressedImage, p("wrist_topic", "/wrist_camera/image_raw/compressed").value,
+                                 self._on_wrist, qos_profile_sensor_data, callback_group=group)
+        self.create_subscription(CameraInfo, p("wrist_info_topic", "/wrist_camera/camera_info").value,
+                                 self._on_wrist_info, 10, callback_group=group)
+        self.objects = None  # the positions the run uses (RealSense, then refined)
         self.cstatus, self.cstatus_time, self.states = None, 0.0, []
         self.detections, self.det_time = None, 0.0
         self.create_subscription(String, f"{self.ns}/status", self._on_cstatus, LATCHED, callback_group=group)
@@ -86,6 +105,29 @@ class Sequencer(Node):
 
     def _on_det(self, msg):
         self.detections, self.det_time = json.loads(msg.data), time.monotonic()
+
+    def _on_wrist(self, msg):
+        self.wrist_img = msg
+
+    def _on_wrist_info(self, msg):
+        self.wrist_K, self.wrist_D = np.array(msg.k, float).reshape(3, 3), np.array(msg.d, float)
+
+    def _wrist_ready(self) -> str:
+        """Set up the wrist camera for look steps: "" when usable, else why not."""
+        if not self.use_wrist:
+            return "look:=false"
+        if self.wrist_K is None:
+            return "no wrist camera_info (is fr3_cameras running?)"
+        if self.task.tcp_T_cam is None:
+            try:
+                t = self.tf.lookup_transform("fr3_link8", self.wrist_frame, rclpy.time.Time()).transform
+            except Exception as e:  # noqa: BLE001
+                return f"no TF fr3_link8 -> {self.wrist_frame}: {e}"
+            T = np.eye(4)
+            T[:3, :3] = quat_matrix([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
+            T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
+            self.task.set_wrist_camera(T)
+        return ""
 
     def _publish(self, message: str | None = None, warn: bool = False):
         if message is not None:
@@ -117,8 +159,13 @@ class Sequencer(Node):
                 return [], f"{name} detection not steady yet"
         b, s = det["ball"], det["support"]
         finger = st.get("finger") if st.get("finger") is not None else 0.04
-        steps, why = self.task.plan(np.array(st["robot_q"]), finger, b["centre"], b["radius"], s["top"], s["radius"], s["height"])
-        return steps, why
+        no_wrist = self._wrist_ready()
+        if no_wrist:
+            self.get_logger().warning(f"no wrist-camera refinement ({no_wrist}): using the RealSense positions")
+        self.objects = {"ball": np.array(b["centre"]), "ball_r": b["radius"],
+                        "support": np.array(s["top"]), "support_r": s["radius"], "support_h": s["height"]}
+        return self.task.plan(np.array(st["robot_q"]), finger, b["centre"], b["radius"], s["top"], s["radius"], s["height"],
+                              look=not no_wrist)
 
     def _on_check(self, req, res):
         if self.state == "running":
@@ -191,10 +238,18 @@ class Sequencer(Node):
             ok, msg = self._call("arm", SetBool.Request(data=True))
             if not ok:
                 raise RuntimeError(f"arm: {msg}")
-            for k, step in enumerate(steps):
+            k = 0
+            while k < len(steps):
+                step = steps[k]
                 self.step = f"{k + 1}/{len(steps)} {step.name}"
                 self._publish(f"step {self.step}")
                 self._do(step, f"ball_place-{k + 1}", dry_run)
+                if step.look and not dry_run:
+                    self._refine(step.look)
+                    if not any(s.look for s in steps[k + 1:]):  # last look: re-plan the rest from here
+                        steps = steps[:k + 1] + self._replan()
+                        self.steps = len(steps)
+                k += 1
             self.state = "done"
             self._publish(done_message if not dry_run else
                           "dry run done: every step was planned and accepted by the commander; nothing moved")
@@ -246,6 +301,21 @@ class Sequencer(Node):
             raise RuntimeError(self.cstatus.get("message", "motion did not finish"))
         if step.finger is None:
             self._check_arrival(step)
+        else:
+            self._check_gripper(step.finger)
+
+    def _check_gripper(self, goal: float):
+        """The commander does not check the gripper's result: did it open, or close on the ball?"""
+        finger = lambda: (self.cstatus or {}).get("finger") or 0.0  # noqa: E731
+        if goal >= OPEN - 1e-4:
+            try:
+                self._wait(lambda: finger() >= OPEN - 0.004, 2.0, "the gripper to open")
+            except RuntimeError:
+                raise RuntimeError(f"the gripper did not open (at {2 * finger() * 1000:.0f} mm)") from None
+        elif self.check_grasp:
+            time.sleep(0.3)
+            if finger() < 0.3 * self.objects["ball_r"]:
+                raise RuntimeError(f"the gripper closed to {2 * finger() * 1000:.0f} mm: it missed the ball")
 
     def _check_arrival(self, step):
         """The arm is where the step wanted it. The arm controller ends a motion with a small
@@ -266,6 +336,39 @@ class Sequencer(Node):
             raise RuntimeError(f"robot ended {where}")
         if e.max() > SETTLED:
             self.get_logger().info(f"{step.name}: ended {where}; within tolerance, continuing")
+
+    def _refine(self, what: str):
+        """Correct the position of `what` ("ball" / "support") from a wrist image taken here."""
+        since = self.get_clock().now().nanoseconds * 1e-9 + 0.3  # an image taken after the arm settled
+        stamp = lambda m: m.header.stamp.sec + m.header.stamp.nanosec * 1e-9  # noqa: E731
+        try:
+            self._wait(lambda: self.wrist_img is not None and stamp(self.wrist_img) > since, 3.0, "a wrist image")
+        except RuntimeError:
+            self._publish(f"{what}: no wrist image, keeping the RealSense position", warn=True)
+            return
+        img = cv2.imdecode(np.frombuffer(bytes(self.wrist_img.data), np.uint8), cv2.IMREAD_COLOR)
+        cam = self.model.fk(np.array(self.cstatus["robot_q"]))["fr3_link8"] @ self.task.flange_T_cam
+        o = self.objects
+        if what == "ball":
+            p, note = wrist.ball_in_wrist(img, self.wrist_K, self.wrist_D, cam, o["ball"], o["ball_r"])
+        else:
+            p, note = wrist.support_in_wrist(img, self.wrist_K, self.wrist_D, cam, o["support"], o["support_r"], o["support_h"])
+        if p is None:
+            self._publish(f"{what}: {note}; keeping the RealSense position", warn=True)
+            return
+        o[what] = p
+        self._publish(f"wrist camera: {note} -> {np.round(p, 3).tolist()}")
+
+    def _replan(self):
+        o, st = self.objects, self.cstatus
+        finger = st.get("finger") if st.get("finger") is not None else 0.04
+        rest, why = self.task.plan(np.array(st["robot_q"]), finger, o["ball"], o["ball_r"], o["support"], o["support_r"],
+                                   o["support_h"], look=False, yaw=self.task.yaw)
+        if not rest:
+            raise RuntimeError(f"cannot plan from the refined positions: {why}")
+        self.get_logger().info(f"grasp the ball at {np.round(o['ball'], 3).tolist()}, "
+                               f"place it on the support at {np.round(o['support'], 3).tolist()}")
+        return rest
 
     # ------------------------------------------------------------------ helpers
     def _wait(self, cond, timeout: float, what: str):

@@ -13,6 +13,7 @@ Read-only: it never commands the robot.
 from __future__ import annotations
 
 import json
+import os
 import time
 
 import numpy as np
@@ -21,6 +22,7 @@ from builtin_interfaces.msg import Duration
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
+import yaml
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
@@ -49,6 +51,18 @@ class Detector(Node):
         p = self.declare_parameter
         self.rate = p("rate", 5.0).value
         self.max_skew = p("max_skew", 0.05).value  # s between the colour and depth frames
+        # The RealSense calibration (fr3_cameras publishes its pose as TF) was solved with depth
+        # multiplied by depth_scale; without it every point is ~1.7 % too close to the camera.
+        calib = os.path.expanduser(p("calibration", "~/workspace/telekinesis-fr3/fr3/scripts/camera_extrinsics.yaml").value)
+        self.depth_scale = p("depth_scale", 0.0).value
+        if self.depth_scale <= 0.0:
+            try:
+                with open(calib) as f:
+                    self.depth_scale = float(yaml.safe_load(f)["depth_scale"])
+            except (OSError, KeyError, TypeError, ValueError):
+                self.depth_scale = 1.0
+                self.get_logger().warning(f"no depth_scale in {calib}: using 1.0 (positions ~1.7 % off)")
+        self.get_logger().info(f"depth scale {self.depth_scale:.4f}")
         self.color_msg = self.depth_msg = self.K = None
         self.tf = Buffer()
         TransformListener(self.tf, self)
@@ -88,7 +102,7 @@ class Detector(Node):
         T = np.eye(4)
         T[:3, :3] = quat_matrix([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])
         T[:3, 3] = [t.translation.x, t.translation.y, t.translation.z]
-        ball, sup, _ = detect(_image(c), _image(d), self.K, T)
+        ball, sup, _ = detect(_image(c), _image(d), self.K, T, self.depth_scale)
         b = self.ball_f.add(None if ball is None else np.r_[ball.centre, ball.radius])
         s = self.sup_f.add(None if sup is None else np.r_[sup.top, sup.radius, sup.height])
         out = {"stamp": tc,
